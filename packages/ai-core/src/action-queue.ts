@@ -280,9 +280,6 @@ export class ActionQueue {
       const next = this.queue.shift()!;
       if (next.turnEpoch < this.currentEpoch) continue;
       await this.executeOne(next, skipIfExists, false);
-      if (typeof requestAnimationFrame !== "undefined" && this.queue.length > 0) {
-        await new Promise((r) => setTimeout(r, 40));
-      }
     }
     this.draining = false;
     this.hooks.onDrained?.();
@@ -1167,15 +1164,9 @@ export class ActionQueue {
               }
               const latestBefore = this.reservedElements.get(el.id);
               if (!latestBefore) continue;
-              // Brisk human beat pause & lightweight speech-caption sync (never stalls the pen!)
-              if (idx > 0) {
-                const isMajorNode = latestBefore.type !== "arrow" && latestBefore.type !== "line";
-                await this.waitForSpeechBeat(
-                  isMajorNode ? latestBefore.text : undefined,
-                  turnEpoch,
-                  isMajorNode ? 45 : 18,
-                  isMajorNode ? 240 : 45
-                );
+              // Snappy keyword-aware beat so nodes land with live speech without lagging behind it
+              if (idx > 0 && latestBefore.type !== "arrow" && latestBefore.type !== "line") {
+                await this.waitForSpeechBeat(latestBefore.text, turnEpoch, 0, 110);
                 if (turnEpoch < this.currentEpoch) {
                   this.reservedElements.delete(el.id);
                   continue;
@@ -1202,8 +1193,8 @@ export class ActionQueue {
               }
               const baseDur = estimateNaturalDrawDuration(current, action.durationMs);
               const dur = current.type === "arrow" || current.type === "line"
-                ? Math.min(210, Math.max(110, Math.round(baseDur * 0.52)))
-                : Math.min(340, Math.max(170, Math.round(baseDur * 0.62)));
+                ? Math.min(150, Math.max(85, Math.round(baseDur * 0.42)))
+                : Math.min(240, Math.max(135, Math.round(baseDur * 0.48)));
               await this.animateAndCommit(current, turnEpoch, dur, origin, actorPeerId);
               this.reservedElements.delete(el.id);
             }
@@ -1277,10 +1268,10 @@ export class ActionQueue {
             this.engine.smoothEnsureVisible(el, 96);
             const firstPt = svgPaths[0]?.[0] ?? { x: el.x + 16, y: el.y + 16 };
             await this.glideCursorToStart(actorPeerId, actorName, actorKind, livePalette.aiAccent, firstPt.x, firstPt.y, "Sketching");
-            // Brisk hand-sketched SVG reveal (~620ms - 1300ms) so visuals land while explaining!
+            // Crisp hand-sketched SVG reveal (~440ms - 880ms) so charts keep pace with live voice
             const sketchDuration = svgPaths.length > 0
-              ? Math.min(1300, Math.max(620, 420 + svgPaths.length * 48))
-              : 460;
+              ? Math.min(880, Math.max(440, 300 + svgPaths.length * 36))
+              : 340;
             await this.animateAndCommit(el, turnEpoch, sketchDuration, origin, actorPeerId, svgPaths);
           } finally {
             this.reservedElements.delete(el.id);
@@ -1353,8 +1344,8 @@ export class ActionQueue {
     const dist = existing ? Math.hypot(x - existing.x, y - existing.y) : 120;
     this.engine.animator.moveCursor(peerId, name, kind, color, x, y, label);
     this.engine.markLiveDirty();
-    if (typeof requestAnimationFrame !== "undefined" && dist > 90) {
-      await new Promise((r) => setTimeout(r, Math.min(100, Math.round(dist * 0.15))));
+    if (typeof requestAnimationFrame !== "undefined" && dist > 140) {
+      await new Promise((r) => setTimeout(r, Math.min(40, Math.round(dist * 0.06))));
     }
   }
 
@@ -1372,6 +1363,7 @@ export class ActionQueue {
         resolve();
         return;
       }
+      const hadReservation = this.reservedElements.has(el.id);
       let finished = false;
       let strokeRef: { cancelling: boolean; progress: number } | null = null;
       const safeResolve = (commit: boolean) => {
@@ -1379,9 +1371,15 @@ export class ActionQueue {
         finished = true;
         clearTimeout(safetyTimer);
         if (commit && turnEpoch >= this.currentEpoch) {
-          const ok = this.engine.store.upsertElement(el, origin, "collaborator");
+          // If erased while animating, skip committing; otherwise commit latest reserved updates/moves.
+          if (hadReservation && !this.reservedElements.has(el.id)) {
+            resolve();
+            return;
+          }
+          const latest = this.reservedElements.get(el.id) ?? el;
+          const ok = this.engine.store.upsertElement(latest, origin, "collaborator");
           if (!ok) {
-            const msg = `Canvas refused to write ${el.type} "${el.text ?? el.id}"`;
+            const msg = `Canvas refused to write ${latest.type} "${latest.text ?? latest.id}"`;
             console.warn("[inkpair]", msg);
             this.hooks.onError?.(msg);
           }

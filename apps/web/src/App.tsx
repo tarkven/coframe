@@ -1173,7 +1173,10 @@ export function App() {
         } else if (ev.type === "interrupted") {
           if (session.capabilities.interruptFlushMode === "hard_flush") {
             playbackRef.current?.flush();
-            queueRef.current?.interrupt();
+            if (engineRef.current) {
+      engineRef.current.suppressAutoFrame = false;
+    }
+    queueRef.current?.interrupt();
           }
           setAiBusy(false);
           setAiStateLabel("Interrupted · Ready");
@@ -1521,7 +1524,10 @@ export function App() {
   const toggleLiveVoice = useCallback(async () => {
     ensurePlaybackQueue().unlock();
     if (liveActive) {
-      queueRef.current?.interrupt();
+      if (engineRef.current) {
+      engineRef.current.suppressAutoFrame = false;
+    }
+    queueRef.current?.interrupt();
       await stopMicStreaming();
       await liveSessionRef.current?.disconnect("complete");
       liveSessionRef.current = null;
@@ -1698,6 +1704,9 @@ export function App() {
         // ignore audio teardown errors
       }
     }
+    if (engineRef.current) {
+      engineRef.current.suppressAutoFrame = false;
+    }
     queueRef.current?.interrupt();
     setDemoAudioBlocked(false);
     setDemoRunning(false);
@@ -1781,6 +1790,12 @@ export function App() {
         return;
       }
       let stepIdx = 0;
+      const eng = engineRef.current;
+      if (eng) {
+        // Keep the camera calm and steady like a tripod filming a real whiteboard session!
+        eng.suppressAutoFrame = true;
+        eng.panToWorldCenter(550, 295, 0.96, false);
+      }
       void runZeroKeyInteractiveDemo(
         q,
         (text) => {
@@ -1800,6 +1815,7 @@ export function App() {
           }
         }
       ).finally(() => {
+        if (eng) eng.suppressAutoFrame = false;
         const wasCancelled = demoCancelRef.current;
         demoRunningRef.current = false;
         demoSpeakingRef.current = false;
@@ -2801,7 +2817,10 @@ export function App() {
         onToggleVision={toggleVision}
         onInterrupt={() => {
           playbackRef.current?.flush();
-          queueRef.current?.interrupt();
+          if (engineRef.current) {
+      engineRef.current.suppressAutoFrame = false;
+    }
+    queueRef.current?.interrupt();
           setAiBusy(false);
           setAiStateLabel("Interrupted");
         }}

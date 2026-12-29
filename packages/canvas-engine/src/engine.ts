@@ -93,10 +93,14 @@ export class CanvasEngine {
   private callbacks: EngineCallbacks;
   private unsubscribeStore: (() => void) | null = null;
   private unsubscribeImageLoad: (() => void) | null = null;
+  private cachedMeta: ReturnType<BoardStore["getMeta"]>;
+  /** Optional guard to keep the camera steady during choreographed walkthroughs. */
+  suppressAutoFrame = false;
 
   constructor(store: BoardStore, callbacks: EngineCallbacks = {}) {
     this.store = store;
     this.callbacks = callbacks;
+    this.cachedMeta = this.store.getMeta();
     this.rebuildSpatial();
     this.attachSubscriptions();
   }
@@ -109,6 +113,7 @@ export class CanvasEngine {
     }
     if (!this.unsubscribeStore) {
       this.unsubscribeStore = this.store.subscribe(() => {
+        this.cachedMeta = this.store.getMeta();
         this.rebuildSpatial();
         this.staticDirty = true;
         this.bgDirty = true;
@@ -306,6 +311,7 @@ export class CanvasEngine {
    * instead of ping-ponging the camera after every individual box.
    */
   smoothEnsureVisible(rect: { x: number; y: number; w: number; h: number }, margin = 120): void {
+    if (this.suppressAutoFrame) return;
     const vb = this.getViewportWorldRect();
     const pad = margin / this.camera.zoom;
     const inside =
@@ -1459,7 +1465,7 @@ export class CanvasEngine {
         this.callbacks.onZoomChange?.(this.camera.zoom);
       }
     }
-    const meta = this.store.getMeta();
+    const meta = this.cachedMeta;
     const dpr = Math.min(2, window.devicePixelRatio || 1);
 
     if (this.bgDirty && this.bgCanvas) {

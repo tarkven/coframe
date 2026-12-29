@@ -741,7 +741,7 @@ export function mapToolCallToAction(name: string, args: Record<string, unknown>)
           : undefined,
         layer: (args.layer as "committed" | "draft" | "annotation") ?? "committed",
         proposalGroupId: typeof args.proposalGroupId === "string" ? args.proposalGroupId : undefined,
-        durationMs: 440
+        durationMs: 260
       };
     }
     case "diagram_illustration": {
@@ -757,7 +757,7 @@ export function mapToolCallToAction(name: string, args: Record<string, unknown>)
           ? { strategy: "relative" as const, anchorId, direction: (args.direction as "right") ?? "right", gap: 64 }
           : undefined,
         layer: "committed" as const,
-        durationMs: 520
+        durationMs: 340
       };
     }
     case "node_create": {
@@ -777,7 +777,7 @@ export function mapToolCallToAction(name: string, args: Record<string, unknown>)
           : { strategy: "open_viewport" as const, gap: 56 },
         layer: (args.layer as "committed" | "draft" | "annotation") ?? "committed",
         proposalGroupId: typeof args.proposalGroupId === "string" ? args.proposalGroupId : undefined,
-        durationMs: 480
+        durationMs: 260
       };
     }
     case "node_update":
@@ -829,7 +829,7 @@ export function mapToolCallToAction(name: string, args: Record<string, unknown>)
         proposalGroupId: typeof args.proposalGroupId === "string" ? args.proposalGroupId : undefined,
         startArrow: "none" as const,
         endArrow: "arrow" as const,
-        durationMs: 360
+        durationMs: 170
       };
     case "sketch_freehand_path": {
       const points = parsePointsArray(args.points);
@@ -839,7 +839,7 @@ export function mapToolCallToAction(name: string, args: Record<string, unknown>)
         points,
         strokeColor: typeof args.strokeColor === "string" ? args.strokeColor : "#0f6b6e",
         strokeWidth: typeof args.strokeWidth === "number" ? args.strokeWidth : 2.5,
-        durationMs: 480
+        durationMs: 280
       };
     }
     case "frame_group": {
@@ -867,7 +867,7 @@ export function mapToolCallToAction(name: string, args: Record<string, unknown>)
         kind,
         note: typeof args.note === "string" ? args.note : undefined,
         color: typeof args.color === "string" ? args.color : defaultColor,
-        durationMs: 420
+        durationMs: 280
       };
     }
     case "element_erase":

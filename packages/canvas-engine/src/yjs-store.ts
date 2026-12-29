@@ -40,12 +40,13 @@ export class BoardStore {
       trackedOrigins: new Set([HUMAN_ORIGIN, AI_ORIGIN, EXTERNAL_AGENT_ORIGIN])
     });
 
-    const notify = () => {
-      for (const fn of this.listeners) fn();
-    };
-    this.elementsMap.observe(notify);
-    this.memoryMap.observe(notify);
-    this.metaMap.observe(notify);
+    // Coalesce multi-map edits (e.g. elementsMap + metaMap.updatedAt) into a single notification per transaction.
+    this.doc.on("afterTransaction", (tx) => {
+      const changed = tx.changed as unknown as Map<unknown, unknown>;
+      if (changed.has(this.elementsMap) || changed.has(this.memoryMap) || changed.has(this.metaMap)) {
+        for (const fn of this.listeners) fn();
+      }
+    });
 
     if (enableIndexedDb) {
       this.persistence = new IndexeddbPersistence(`inkpair-board-${boardId}`, this.doc);

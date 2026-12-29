@@ -59,14 +59,6 @@ function abortablePause(
   });
 }
 
-function withDuration(action: BoardAction | null, durationMs: number): BoardAction | null {
-  if (!action) return null;
-  if ("durationMs" in action) {
-    return { ...action, durationMs };
-  }
-  return action;
-}
-
 /**
  * Zero-Key Interactive Live Demo:
  * Choreographs every box, arrow, red-pen circle, annotation, draft cache, SVG chart,
@@ -230,11 +222,22 @@ export async function runZeroKeyInteractiveDemo(
     return { waitForCue, waitFinished };
   };
 
-  const runAction = async (toolName: string, args: Record<string, unknown>, durationMs?: number) => {
+  const runAction = async (
+    toolName: string,
+    args: Record<string, unknown>,
+    durationMs?: number,
+    absolutePos?: { x: number; y: number }
+  ) => {
     if (isCancelled()) return undefined;
     const raw = mapToolCallToAction(toolName, args);
-    const act = durationMs !== undefined ? withDuration(raw, durationMs) : raw;
-    if (!act) return undefined;
+    if (!raw) return undefined;
+    let act: BoardAction = raw;
+    if (durationMs !== undefined && "durationMs" in act) {
+      act = { ...act, durationMs };
+    }
+    if (absolutePos && "placement" in act) {
+      act = { ...act, placement: { strategy: "absolute", x: absolutePos.x, y: absolutePos.y, gap: 56 } };
+    }
     return queue.enqueueAndAwait(act);
   };
 
@@ -245,102 +248,101 @@ export async function runZeroKeyInteractiveDemo(
     let dbId: string | undefined;
     let cacheId: string | undefined;
 
-    // Beat 1 (8.57s): Draw title -> Browser -> API Gateway (+ arrow) -> Postgres (+ arrow) right on cue!
+    // Beat 1 (8.57s): Continuous anticipated drawing — pen starts slightly ahead of each noun!
     const b1 = startBeat(
       "Let's sketch the naive read path first: Browser hits the API Gateway, which queries Postgres directly on every single page load.",
       DEMO_AUDIO_CLIPS.beat1
     );
 
-    await b1.waitForCue(0.12);
+    await b1.waitForCue(0.05);
     titleId = (
-      await runAction("node_create", { kind: "text", text: "Read Path · Naive vs Cached" }, 340)
-    )?.elementId;
-
-    await b1.waitForCue(2.45);
-    clientId = (
       await runAction(
         "node_create",
-        {
-          kind: "rect",
-          text: "Browser",
-          subtext: "10k req/sec",
-          anchorId: titleId,
-          direction: "below"
-        },
-        420
+        { kind: "text", text: "Read Path · Naive vs Cached" },
+        240,
+        { x: 120, y: 100 }
       )
     )?.elementId;
 
-    await b1.waitForCue(3.55);
+    await b1.waitForCue(2.2);
+    clientId = (
+      await runAction(
+        "node_create",
+        { kind: "rect", text: "Browser", subtext: "10k req/sec" },
+        270,
+        { x: 120, y: 175 }
+      )
+    )?.elementId;
+
+    await b1.waitForCue(3.25);
     apiId = (
       await runAction(
         "node_create",
-        {
-          kind: "rect",
-          text: "API Gateway",
-          subtext: "Stateless",
-          anchorId: clientId,
-          direction: "right"
-        },
-        420
+        { kind: "rect", text: "API Gateway", subtext: "Stateless" },
+        270,
+        { x: 375, y: 175 }
       )
     )?.elementId;
     if (clientId && apiId) {
       await runAction(
         "edge_connect",
         { fromId: clientId, toId: apiId, label: "HTTPS GET" },
-        240
+        150
       );
     }
 
-    await b1.waitForCue(5.25);
+    await b1.waitForCue(4.95);
     dbId = (
       await runAction(
         "node_create",
-        {
-          kind: "rect",
-          text: "Postgres Primary",
-          subtext: "Disk I/O · 140ms",
-          anchorId: apiId,
-          direction: "right"
-        },
-        460
+        { kind: "rect", text: "Postgres Primary", subtext: "Disk I/O · 140ms" },
+        290,
+        { x: 635, y: 175 }
       )
     )?.elementId;
     if (apiId && dbId) {
       await runAction(
         "edge_connect",
         { fromId: apiId, toId: dbId, label: "SELECT *" },
-        240
+        150
       );
+    }
+    void titleId;
+
+    await b1.waitForCue(6.9);
+    if (dbId) {
+      await runAction("cursor_move", { targetId: dbId, statusLabel: "Direct DB hit" });
     }
 
     await b1.waitFinished();
     if (isCancelled()) return;
-    await abortablePause(220, isCancelled, registerCancel);
+    await abortablePause(80, isCancelled, registerCancel);
 
-    // Beat 2 (10.82s): Circle bottleneck -> Spotlight Postgres -> Write 140ms callout right on cue!
+    // Beat 2 (10.82s): Red-pen circle -> spotlight -> live gesture -> underline + 140ms callout right on cue!
     if (dbId) {
       const b2 = startBeat(
         "Spot the bottleneck right here: Postgres Primary is doing full disk reads for hot items, so p95 latency spikes to 140ms under load.",
         DEMO_AUDIO_CLIPS.beat2
       );
 
-      await b2.waitForCue(0.15);
+      await b2.waitForCue(0.08);
       await runAction(
         "annotation_mark",
         { targetId: dbId, kind: "circle", color: "#D94F3D" },
-        650
+        460
       );
 
-      await b2.waitForCue(2.55);
+      await b2.waitForCue(2.35);
       await runAction(
         "attention_spotlight",
         { targetIds: [dbId], label: "Hot-key bottleneck", color: "#D94F3D" },
-        4200
+        4800
       );
 
-      await b2.waitForCue(8.05);
+      await b2.waitForCue(5.1);
+      await runAction("cursor_move", { targetId: dbId, statusLabel: "Full disk reads" });
+
+      await b2.waitForCue(7.85);
       await runAction(
         "annotation_mark",
         {
@@ -349,43 +351,45 @@ export async function runZeroKeyInteractiveDemo(
           color: "#D94F3D",
           note: "Hot-key bottleneck (140ms p95)"
         },
-        420
+        280
       );
 
       await b2.waitFinished();
       if (isCancelled()) return;
-      await abortablePause(220, isCancelled, registerCancel);
+      await abortablePause(80, isCancelled, registerCancel);
     }
 
-    // Beat 3 (9.77s): Begin proposal -> Draw dashed Redis Cache -> Connect dashed edge -> Green check on "6ms"!
+    // Beat 3 (9.77s): Begin draft -> glide -> dashed Redis Cache -> dashed arrow -> green check right on "6ms"!
     const b3 = startBeat(
       "Let's evolve it cleanly: I'll propose a Redis Read-Through Cache right below the API Gateway on the draft layer so hot reads return in around 6ms.",
       DEMO_AUDIO_CLIPS.beat3
     );
 
-    await b3.waitForCue(0.1);
+    await b3.waitForCue(0.05);
     await runAction("proposal_begin", {
       groupId: "demo_redis_cache",
       summary: "Add Redis read-through cache for hot keys"
     });
+    if (apiId) {
+      await runAction("cursor_move", { targetId: apiId, statusLabel: "Proposing cache…" });
+    }
 
-    await b3.waitForCue(1.9);
+    await b3.waitForCue(1.65);
     cacheId = (
       await runAction(
         "node_create",
         {
           text: "Redis Cache\nIn-memory · 6ms",
           kind: "rect",
-          anchorId: apiId,
-          direction: "below",
           layer: "draft",
           proposalGroupId: "demo_redis_cache"
         },
-        460
+        300,
+        { x: 375, y: 345 }
       )
     )?.elementId;
 
-    await b3.waitForCue(4.0);
+    await b3.waitForCue(3.75);
     if (apiId && cacheId) {
       await runAction(
         "edge_connect",
@@ -396,44 +400,48 @@ export async function runZeroKeyInteractiveDemo(
           layer: "draft",
           proposalGroupId: "demo_redis_cache"
         },
-        260
+        160
       );
     }
 
-    await b3.waitForCue(8.05);
+    await b3.waitForCue(5.55);
+    if (cacheId) {
+      await runAction("cursor_move", { targetId: cacheId, statusLabel: "Draft proposal" });
+    }
+
+    await b3.waitForCue(7.85);
     if (cacheId) {
       await runAction(
         "annotation_mark",
         { targetId: cacheId, kind: "check", color: "#1F6E43" },
-        520
+        360
       );
     }
 
     await b3.waitFinished();
     if (isCancelled()) return;
-    await abortablePause(220, isCancelled, registerCancel);
+    await abortablePause(80, isCancelled, registerCancel);
 
-    // Beat 4 (9.31s): Sketch Latency SVG -> Record ADR & spotlight draft -> Point at API Gateway!
+    // Beat 4 (9.31s): Sketch Latency SVG -> record ADR & spotlight draft -> point at API Gateway!
     const b4 = startBeat(
       "Here's the latency drop sketched visually — you can accept or discard the dashed Redis proposal in the bar below, or click any box to point & ask!",
       DEMO_AUDIO_CLIPS.beat4
     );
 
-    await b4.waitForCue(0.15);
+    await b4.waitForCue(0.08);
     await runAction(
       "diagram_illustration",
       {
         title: "Latency Comparison",
         svg: DEMO_LATENCY_SVG,
         width: 340,
-        height: 170,
-        anchorId: cacheId,
-        direction: "right"
+        height: 170
       },
-      900
+      620,
+      { x: 635, y: 322 }
     );
 
-    await b4.waitForCue(3.25);
+    await b4.waitForCue(3.05);
     await runAction("memory_record", {
       kind: "decision",
       text: "Introduce Redis read-through cache to cut p95 latency from 140ms to 6ms"
@@ -446,7 +454,7 @@ export async function runZeroKeyInteractiveDemo(
       );
     }
 
-    await b4.waitForCue(7.1);
+    await b4.waitForCue(6.95);
     if (apiId) {
       await runAction(
         "attention_point",

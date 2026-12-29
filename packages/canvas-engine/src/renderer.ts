@@ -184,14 +184,16 @@ export function drawBackgroundGrid(
 
   ctx.save();
   if (gridStyle === "dots") {
+    const r = Math.max(1, Math.min(1.6, camera.zoom));
     ctx.fillStyle = palette.gridStrong;
+    ctx.beginPath();
     for (let x = offsetX; x < width; x += step) {
       for (let y = offsetY; y < height; y += step) {
-        ctx.beginPath();
-        ctx.arc(x, y, Math.max(1, Math.min(1.6, camera.zoom)), 0, Math.PI * 2);
-        ctx.fill();
+        ctx.moveTo(x + r, y);
+        ctx.arc(x, y, r, 0, Math.PI * 2);
       }
     }
+    ctx.fill();
   } else if (gridStyle === "grid") {
     ctx.strokeStyle = palette.grid;
     ctx.lineWidth = 1;
