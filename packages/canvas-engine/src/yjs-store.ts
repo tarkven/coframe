@@ -22,10 +22,12 @@ export class BoardStore {
   readonly metaMap: Y.Map<unknown>;
   readonly undoManager: Y.UndoManager;
   private persistence: IndexeddbPersistence | null = null;
+  private readonly ready: Promise<void>;
+  private readonly createdAt = Date.now();
   private listeners = new Set<() => void>();
   private role: RoomRole = "owner";
 
-  constructor(boardId: string, enableIndexedDb = typeof indexedDB !== "undefined", initialSnapshot?: Uint8Array) {
+  constructor(private readonly boardId: string, enableIndexedDb = typeof indexedDB !== "undefined", initialSnapshot?: Uint8Array) {
     this.doc = new Y.Doc();
     if (initialSnapshot) {
       Y.applyUpdate(this.doc, initialSnapshot, HUMAN_ORIGIN);
@@ -33,20 +35,6 @@ export class BoardStore {
     this.elementsMap = this.doc.getMap<BoardElement>("elements");
     this.memoryMap = this.doc.getMap<MemoryEntry>("memory");
     this.metaMap = this.doc.getMap<unknown>("meta");
-
-    if (!this.metaMap.get("id")) {
-      const now = Date.now();
-      this.doc.transact(() => {
-        this.metaMap.set("id", boardId);
-        this.metaMap.set("title", "Untitled Board");
-        this.metaMap.set("theme", "vellum");
-        this.metaMap.set("gridStyle", "grid");
-        this.metaMap.set("defaultStyle", "sketchy");
-        this.metaMap.set("modeId", "tutor");
-        this.metaMap.set("createdAt", now);
-        this.metaMap.set("updatedAt", now);
-      }, HUMAN_ORIGIN);
-    }
 
     this.undoManager = new Y.UndoManager([this.elementsMap, this.memoryMap], {
       trackedOrigins: new Set([HUMAN_ORIGIN, AI_ORIGIN, EXTERNAL_AGENT_ORIGIN])
@@ -61,12 +49,25 @@ export class BoardStore {
 
     if (enableIndexedDb) {
       this.persistence = new IndexeddbPersistence(`inkpair-board-${boardId}`, this.doc);
+      // Defaults written before replay would compete with saved values as concurrent Yjs edits.
+      this.ready = this.persistence.whenSynced.then(() => this.initializeMeta());
+    } else {
+      this.initializeMeta();
+      this.ready = Promise.resolve();
     }
   }
 
+  private initializeMeta(): void {
+    if (this.metaMap.has("id")) return;
+    this.doc.transact(() => {
+      for (const [key, value] of Object.entries(this.getMeta())) {
+        if (!this.metaMap.has(key)) this.metaMap.set(key, value);
+      }
+    }, HUMAN_ORIGIN);
+  }
+
   whenSynced(): Promise<void> {
-    if (!this.persistence) return Promise.resolve();
-    return this.persistence.whenSynced.then(() => undefined);
+    return this.ready;
   }
 
   setRole(role: RoomRole): void {
@@ -80,14 +81,14 @@ export class BoardStore {
 
   getMeta(): BoardMeta {
     return {
-      id: String(this.metaMap.get("id") ?? "default"),
+      id: String(this.metaMap.get("id") ?? this.boardId),
       title: String(this.metaMap.get("title") ?? "Untitled Board"),
       theme: (this.metaMap.get("theme") as BoardMeta["theme"]) ?? "vellum",
       gridStyle: (this.metaMap.get("gridStyle") as BoardMeta["gridStyle"]) ?? "grid",
       defaultStyle: (this.metaMap.get("defaultStyle") as BoardMeta["defaultStyle"]) ?? "sketchy",
       modeId: (this.metaMap.get("modeId") as BoardMeta["modeId"]) ?? "tutor",
-      createdAt: Number(this.metaMap.get("createdAt") ?? Date.now()),
-      updatedAt: Number(this.metaMap.get("updatedAt") ?? Date.now())
+      createdAt: Number(this.metaMap.get("createdAt") ?? this.createdAt),
+      updatedAt: Number(this.metaMap.get("updatedAt") ?? this.createdAt)
     };
   }
 
