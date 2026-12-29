@@ -1,5 +1,6 @@
 import type { ActionQueue } from "@inkpair/ai-core";
 import { mapToolCallToAction } from "@inkpair/ai-core";
+import type { BoardAction } from "@inkpair/schema";
 
 const DEMO_LATENCY_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 340 170">
   <rect x="0" y="0" width="340" height="170" rx="10" fill="#fbf9f5"/>
@@ -27,17 +28,21 @@ export interface DemoVoiceoverOptions {
 }
 
 const DEMO_AUDIO_CLIPS = {
-  beat1: "/demo/beat-1.mp3",
-  beat2: "/demo/beat-2.mp3",
-  beat3: "/demo/beat-3.mp3",
-  beat4: "/demo/beat-4.mp3"
+  beat1: { src: "/demo/beat-1.mp3", durationSec: 8.568 },
+  beat2: { src: "/demo/beat-2.mp3", durationSec: 10.824 },
+  beat3: { src: "/demo/beat-3.mp3", durationSec: 9.768 },
+  beat4: { src: "/demo/beat-4.mp3", durationSec: 9.312 }
 } as const;
 
 /** Tiny valid silent WAV used solely to unlock the reusable HTMLAudioElement inside a click gesture. */
 export const SILENT_UNLOCK_WAV =
   "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
 
-function abortablePause(ms: number, isCancelled: () => boolean, registerCancel: (fn: () => void) => () => void): Promise<void> {
+function abortablePause(
+  ms: number,
+  isCancelled: () => boolean,
+  registerCancel: (fn: () => void) => () => void
+): Promise<void> {
   if (ms <= 0 || isCancelled()) return Promise.resolve();
   return new Promise((resolve) => {
     let settled = false;
@@ -54,10 +59,19 @@ function abortablePause(ms: number, isCancelled: () => boolean, registerCancel: 
   });
 }
 
+function withDuration(action: BoardAction | null, durationMs: number): BoardAction | null {
+  if (!action) return null;
+  if ("durationMs" in action) {
+    return { ...action, durationMs };
+  }
+  return action;
+}
+
 /**
  * Zero-Key Interactive Live Demo:
- * Runs a real choreographed human whiteboard walkthrough directly through ActionQueue
- * with synced pre-recorded neural voiceover clips under `/demo/beat-*.mp3` — no API key required!
+ * Choreographs every box, arrow, red-pen circle, annotation, draft cache, SVG chart,
+ * and spotlight directly off `audio.currentTime` so visuals appear in real-time lockstep
+ * with the pre-recorded neural voiceover clips under `/demo/beat-*.mp3`.
  */
 export async function runZeroKeyInteractiveDemo(
   queue: ActionQueue,
@@ -88,214 +102,360 @@ export async function runZeroKeyInteractiveDemo(
 
   voice?.registerStop?.(stopAll);
 
-  const startBeatAudio = (src: string): { played: Promise<boolean>; waitEnded: Promise<void> } => {
-    const audio = voice?.audioElement;
-    if (!audio || isCancelled()) {
-      return { played: Promise.resolve(false), waitEnded: Promise.resolve() };
-    }
+  interface BeatClock {
+    waitForCue: (targetSec: number) => Promise<void>;
+    waitFinished: () => Promise<void>;
+  }
 
-    let ended = false;
+  const startBeat = (
+    caption: string,
+    clip: { src: string; durationSec: number }
+  ): BeatClock => {
+    onCaption(caption);
+    queue.notifyCaptionText(caption);
+
+    const audio = voice?.audioElement ?? null;
+    const beatWallStart = performance.now();
+    let audioPlaying = false;
+    let audioEnded = false;
     let resolveEnded: (() => void) | null = null;
-    const waitEnded = new Promise<void>((resolve) => {
+
+    const waitAudioEnded = new Promise<void>((resolve) => {
       resolveEnded = resolve;
     });
 
-    const cleanup = () => {
-      if (ended) return;
-      ended = true;
-      audio.onended = null;
-      audio.onerror = null;
+    const cleanupAudio = () => {
+      if (audioEnded) return;
+      audioEnded = true;
+      if (audio) {
+        audio.onended = null;
+        audio.onerror = null;
+      }
       voice?.onSpeakingChange?.(false);
       if (activeAudioStop === stopThis) activeAudioStop = null;
       resolveEnded?.();
     };
 
     const stopThis = () => {
-      try {
-        audio.pause();
-        audio.currentTime = 0;
-      } catch {
-        // ignore audio reset failures
+      if (audio) {
+        try {
+          audio.pause();
+          audio.currentTime = 0;
+        } catch {
+          // ignore audio reset failures
+        }
       }
-      cleanup();
+      cleanupAudio();
     };
 
-    activeAudioStop = stopThis;
-    audio.onended = cleanup;
-    audio.onerror = cleanup;
-    audio.muted = Boolean(voice?.isMuted?.());
-    audio.src = src;
-    try {
-      audio.currentTime = 0;
-    } catch {
-      // safe before metadata loads
+    if (audio && !isCancelled()) {
+      activeAudioStop = stopThis;
+      audio.onended = cleanupAudio;
+      audio.onerror = cleanupAudio;
+      audio.muted = Boolean(voice?.isMuted?.());
+      audio.src = clip.src;
+      try {
+        audio.currentTime = 0;
+      } catch {
+        // safe before metadata loads
+      }
+
+      // Kick off playback immediately; cue waits track `audio.currentTime` once active.
+      audio
+        .play()
+        .then(() => {
+          if (audioEnded || isCancelled()) {
+            stopThis();
+            return;
+          }
+          audioPlaying = true;
+          voice?.onSpeakingChange?.(true);
+        })
+        .catch(() => {
+          if (!audioBlockedNotified && !isCancelled()) {
+            audioBlockedNotified = true;
+            voice?.onAudioBlocked?.();
+          }
+          cleanupAudio();
+        });
+    } else {
+      cleanupAudio();
     }
 
-    const played = audio
-      .play()
-      .then(() => {
-        if (ended || isCancelled()) {
-          stopThis();
-          return false;
-        }
-        voice?.onSpeakingChange?.(true);
-        return true;
-      })
-      .catch(() => {
-        if (!audioBlockedNotified && !isCancelled()) {
-          audioBlockedNotified = true;
-          voice?.onAudioBlocked?.();
-        }
-        cleanup();
-        return false;
+    const waitForCue = (targetSec: number): Promise<void> => {
+      if (isCancelled() || targetSec <= 0) return Promise.resolve();
+      return new Promise((resolve) => {
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          if (timer) clearTimeout(timer);
+          unregister();
+          resolve();
+        };
+        const unregister = registerCancel(finish);
+        const tick = () => {
+          if (settled || isCancelled()) {
+            finish();
+            return;
+          }
+          // Prefer exact hardware audio clock when playing (even while muted!); fall back to wall clock.
+          const elapsedSec =
+            audioPlaying && audio
+              ? audio.currentTime
+              : (performance.now() - beatWallStart) / 1000;
+          if (elapsedSec >= targetSec || (audioPlaying && audioEnded)) {
+            finish();
+            return;
+          }
+          timer = setTimeout(tick, 35);
+        };
+        tick();
       });
+    };
 
-    return { played, waitEnded };
+    const waitFinished = async () => {
+      if (isCancelled()) return;
+      if (audioPlaying) {
+        await waitAudioEnded;
+      } else {
+        const remainingMs = Math.max(0, clip.durationSec * 1000 - (performance.now() - beatWallStart));
+        if (remainingMs > 0 && !isCancelled()) {
+          await abortablePause(Math.min(remainingMs, 1800), isCancelled, registerCancel);
+        }
+      }
+    };
+
+    return { waitForCue, waitFinished };
   };
 
-  const step = async (
-    caption: string,
-    audioSrc: string,
-    fn: () => Promise<unknown>,
-    silentAfterMs = 900,
-    voicedAfterMs = 360
-  ) => {
-    if (isCancelled()) return;
-    onCaption(caption);
-    queue.notifyCaptionText(caption);
-
-    const clip = startBeatAudio(audioSrc);
-    await fn();
-    if (isCancelled()) {
-      stopAll();
-      return;
-    }
-
-    const didPlay = await clip.played;
-    if (didPlay && !isCancelled()) {
-      await clip.waitEnded;
-    }
-
-    if (!isCancelled()) {
-      const delay = didPlay ? voicedAfterMs : silentAfterMs;
-      if (delay > 0) await abortablePause(delay, isCancelled, registerCancel);
-    }
+  const runAction = async (toolName: string, args: Record<string, unknown>, durationMs?: number) => {
+    if (isCancelled()) return undefined;
+    const raw = mapToolCallToAction(toolName, args);
+    const act = durationMs !== undefined ? withDuration(raw, durationMs) : raw;
+    if (!act) return undefined;
+    return queue.enqueueAndAwait(act);
   };
 
   try {
-    let diagIds: Record<string, string> = {};
+    let titleId: string | undefined;
+    let clientId: string | undefined;
+    let apiId: string | undefined;
+    let dbId: string | undefined;
+    let cacheId: string | undefined;
 
-    await step(
+    // Beat 1 (8.57s): Draw title -> Browser -> API Gateway (+ arrow) -> Postgres (+ arrow) right on cue!
+    const b1 = startBeat(
       "Let's sketch the naive read path first: Browser hits the API Gateway, which queries Postgres directly on every single page load.",
-      DEMO_AUDIO_CLIPS.beat1,
-      async () => {
-        const act = mapToolCallToAction("diagram_create", {
-          title: "Read Path · Naive vs Cached",
-          layout: "architecture",
-          direction: "LR",
-          nodes: [
-            { id: "client", label: "Browser", subtext: "10k req/sec" },
-            { id: "api", label: "API Gateway", subtext: "Stateless" },
-            { id: "db", label: "Postgres Primary", subtext: "Disk I/O · 140ms" }
-          ],
-          edges: [
-            { from: "client", to: "api", label: "HTTPS GET" },
-            { from: "api", to: "db", label: "SELECT *" }
-          ]
-        });
-        if (act) {
-          const res = await queue.enqueueAndAwait(act);
-          diagIds = res.nodeIds ?? {};
-        }
-      },
-      1500,
-      360
+      DEMO_AUDIO_CLIPS.beat1
     );
 
-    if (isCancelled()) return;
+    await b1.waitForCue(0.12);
+    titleId = (
+      await runAction("node_create", { kind: "text", text: "Read Path · Naive vs Cached" }, 340)
+    )?.elementId;
 
-    if (diagIds.db) {
-      await step(
-        "Spot the bottleneck right here: Postgres Primary is doing full disk reads for hot items, so p95 latency spikes to 140ms under load.",
-        DEMO_AUDIO_CLIPS.beat2,
-        async () => {
-          const mark = mapToolCallToAction("annotation_mark", {
-            targetId: diagIds.db,
-            kind: "circle",
-            color: "#D94F3D",
-            note: "Hot-key bottleneck (140ms p95)"
-          });
-          if (mark) await queue.enqueueAndAwait(mark);
+    await b1.waitForCue(2.45);
+    clientId = (
+      await runAction(
+        "node_create",
+        {
+          kind: "rect",
+          text: "Browser",
+          subtext: "10k req/sec",
+          anchorId: titleId,
+          direction: "below"
         },
-        1100,
-        360
+        420
+      )
+    )?.elementId;
+
+    await b1.waitForCue(3.55);
+    apiId = (
+      await runAction(
+        "node_create",
+        {
+          kind: "rect",
+          text: "API Gateway",
+          subtext: "Stateless",
+          anchorId: clientId,
+          direction: "right"
+        },
+        420
+      )
+    )?.elementId;
+    if (clientId && apiId) {
+      await runAction(
+        "edge_connect",
+        { fromId: clientId, toId: apiId, label: "HTTPS GET" },
+        240
       );
     }
 
+    await b1.waitForCue(5.25);
+    dbId = (
+      await runAction(
+        "node_create",
+        {
+          kind: "rect",
+          text: "Postgres Primary",
+          subtext: "Disk I/O · 140ms",
+          anchorId: apiId,
+          direction: "right"
+        },
+        460
+      )
+    )?.elementId;
+    if (apiId && dbId) {
+      await runAction(
+        "edge_connect",
+        { fromId: apiId, toId: dbId, label: "SELECT *" },
+        240
+      );
+    }
+
+    await b1.waitFinished();
     if (isCancelled()) return;
+    await abortablePause(220, isCancelled, registerCancel);
 
-    let cacheId: string | undefined;
-    await step(
+    // Beat 2 (10.82s): Circle bottleneck -> Spotlight Postgres -> Write 140ms callout right on cue!
+    if (dbId) {
+      const b2 = startBeat(
+        "Spot the bottleneck right here: Postgres Primary is doing full disk reads for hot items, so p95 latency spikes to 140ms under load.",
+        DEMO_AUDIO_CLIPS.beat2
+      );
+
+      await b2.waitForCue(0.15);
+      await runAction(
+        "annotation_mark",
+        { targetId: dbId, kind: "circle", color: "#D94F3D" },
+        650
+      );
+
+      await b2.waitForCue(2.55);
+      await runAction(
+        "attention_spotlight",
+        { targetIds: [dbId], label: "Hot-key bottleneck", color: "#D94F3D" },
+        4200
+      );
+
+      await b2.waitForCue(8.05);
+      await runAction(
+        "annotation_mark",
+        {
+          targetId: dbId,
+          kind: "underline",
+          color: "#D94F3D",
+          note: "Hot-key bottleneck (140ms p95)"
+        },
+        420
+      );
+
+      await b2.waitFinished();
+      if (isCancelled()) return;
+      await abortablePause(220, isCancelled, registerCancel);
+    }
+
+    // Beat 3 (9.77s): Begin proposal -> Draw dashed Redis Cache -> Connect dashed edge -> Green check on "6ms"!
+    const b3 = startBeat(
       "Let's evolve it cleanly: I'll propose a Redis Read-Through Cache right below the API Gateway on the draft layer so hot reads return in around 6ms.",
-      DEMO_AUDIO_CLIPS.beat3,
-      async () => {
-        const begin = mapToolCallToAction("proposal_begin", {
-          groupId: "demo_redis_cache",
-          summary: "Add Redis read-through cache for hot keys"
-        });
-        if (begin) await queue.enqueueAndAwait(begin);
+      DEMO_AUDIO_CLIPS.beat3
+    );
 
-        const cacheAct = mapToolCallToAction("node_create", {
+    await b3.waitForCue(0.1);
+    await runAction("proposal_begin", {
+      groupId: "demo_redis_cache",
+      summary: "Add Redis read-through cache for hot keys"
+    });
+
+    await b3.waitForCue(1.9);
+    cacheId = (
+      await runAction(
+        "node_create",
+        {
           text: "Redis Cache\nIn-memory · 6ms",
           kind: "rect",
-          anchorId: diagIds.api,
+          anchorId: apiId,
           direction: "below",
           layer: "draft",
           proposalGroupId: "demo_redis_cache"
-        });
-        if (cacheAct) {
-          const res = await queue.enqueueAndAwait(cacheAct);
-          cacheId = res.elementId;
-        }
+        },
+        460
+      )
+    )?.elementId;
 
-        if (diagIds.api && cacheId) {
-          const edge = mapToolCallToAction("edge_connect", {
-            fromId: diagIds.api,
-            toId: cacheId,
-            label: "Cache hit (95%)",
-            layer: "draft",
-            proposalGroupId: "demo_redis_cache"
-          });
-          if (edge) await queue.enqueueAndAwait(edge);
-        }
-      },
-      1200,
-      360
-    );
+    await b3.waitForCue(4.0);
+    if (apiId && cacheId) {
+      await runAction(
+        "edge_connect",
+        {
+          fromId: apiId,
+          toId: cacheId,
+          label: "Cache hit (95%)",
+          layer: "draft",
+          proposalGroupId: "demo_redis_cache"
+        },
+        260
+      );
+    }
 
+    await b3.waitForCue(8.05);
+    if (cacheId) {
+      await runAction(
+        "annotation_mark",
+        { targetId: cacheId, kind: "check", color: "#1F6E43" },
+        520
+      );
+    }
+
+    await b3.waitFinished();
     if (isCancelled()) return;
+    await abortablePause(220, isCancelled, registerCancel);
 
-    await step(
+    // Beat 4 (9.31s): Sketch Latency SVG -> Record ADR & spotlight draft -> Point at API Gateway!
+    const b4 = startBeat(
       "Here's the latency drop sketched visually — you can accept or discard the dashed Redis proposal in the bar below, or click any box to point & ask!",
-      DEMO_AUDIO_CLIPS.beat4,
-      async () => {
-        const svgAct = mapToolCallToAction("diagram_illustration", {
-          title: "Latency Comparison",
-          svg: DEMO_LATENCY_SVG,
-          w: 340,
-          h: 170
-        });
-        if (svgAct) await queue.enqueueAndAwait(svgAct);
-
-        const mem = mapToolCallToAction("memory_record", {
-          kind: "decision",
-          text: "Introduce Redis read-through cache to cut p95 latency from 140ms to 6ms"
-        });
-        if (mem) await queue.enqueueAndAwait(mem);
-      },
-      500,
-      250
+      DEMO_AUDIO_CLIPS.beat4
     );
+
+    await b4.waitForCue(0.15);
+    await runAction(
+      "diagram_illustration",
+      {
+        title: "Latency Comparison",
+        svg: DEMO_LATENCY_SVG,
+        width: 340,
+        height: 170,
+        anchorId: cacheId,
+        direction: "right"
+      },
+      900
+    );
+
+    await b4.waitForCue(3.25);
+    await runAction("memory_record", {
+      kind: "decision",
+      text: "Introduce Redis read-through cache to cut p95 latency from 140ms to 6ms"
+    });
+    if (cacheId) {
+      await runAction(
+        "attention_spotlight",
+        { targetIds: [cacheId], label: "Accept or Discard below", color: "#00696D" },
+        3400
+      );
+    }
+
+    await b4.waitForCue(7.1);
+    if (apiId) {
+      await runAction(
+        "attention_point",
+        { targetId: apiId, label: "Click any box to point & ask!" },
+        2000
+      );
+    }
+
+    await b4.waitFinished();
   } finally {
     stopAll();
     voice?.registerStop?.(null);
