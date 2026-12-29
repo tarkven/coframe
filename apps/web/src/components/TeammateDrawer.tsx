@@ -42,6 +42,7 @@ interface TeammateDrawerProps {
   visionEnabled: boolean;
   modeId: ModeId;
   responseStyle: "concise" | "balanced" | "deep";
+  replyMode: "synced" | "live";
   providerId: ProviderId;
   hasBoardElements: boolean;
   captions: CaptionEntry[];
@@ -55,6 +56,7 @@ interface TeammateDrawerProps {
   onInterrupt: () => void;
   onModeChange: (m: ModeId) => void;
   onResponseStyleChange: (s: "concise" | "balanced" | "deep") => void;
+  onReplyModeChange: (mode: "synced" | "live") => void;
   onWalkThroughBoard: () => void;
   onSendMessage: (text: string) => void;
   onFocusElement: (elementId: string) => void;
@@ -87,6 +89,7 @@ export function TeammateDrawer({
   visionEnabled,
   modeId,
   responseStyle,
+  replyMode,
   providerId,
   hasBoardElements,
   captions,
@@ -100,6 +103,7 @@ export function TeammateDrawer({
   onInterrupt,
   onModeChange,
   onResponseStyleChange,
+  onReplyModeChange,
   onWalkThroughBoard,
   onSendMessage,
   onFocusElement,
@@ -312,6 +316,31 @@ export function TeammateDrawer({
               {BUILTIN_MODE_PACKS[id].name}
             </button>
           ))}
+        </div>
+        <div className="drawer-section-label" style={{ marginTop: 8 }}>Explanation Style</div>
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 5 }}>
+          {(
+            [
+              ["synced", "Synced Story"],
+              ["live", "Live Stream"]
+            ] as const
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              aria-pressed={replyMode === id}
+              className="mode-btn"
+              style={{ border: "1px solid var(--border)", textAlign: "center", padding: "5px 6px", fontSize: 11.5 }}
+              onClick={() => onReplyModeChange(id)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <div style={{ fontSize: 11, color: "var(--ink-muted)", marginTop: 4 }}>
+          {replyMode === "synced"
+            ? "Plans a full storyboard first, then draws in exact lockstep with voice — just like the demo."
+            : "Streams tokens immediately for faster casual back-and-forth."}
         </div>
         <div className="drawer-section-label" style={{ marginTop: 8 }}>Explanation Depth</div>
         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 5 }}>
@@ -543,7 +572,7 @@ export function TeammateDrawer({
               type="button"
               className="drawer-cta secondary"
               disabled={aiBusy}
-              title="Ask AI to spotlight and trace the current diagram step by step"
+              title="Plan a choreographed storyboard synced to voice for the current board"
               onClick={onWalkThroughBoard}
             >
               <Play size={14} aria-hidden="true" />

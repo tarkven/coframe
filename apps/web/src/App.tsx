@@ -80,6 +80,9 @@ import {
   GeminiLiveSession,
   ModularPipelineSession,
   OpenAIRealtimeSession,
+  planHybridStoryboard,
+  runHybridStoryboard,
+  type HybridProviderKind,
   type ModularPipelineConfig
 } from "@inkpair/providers";
 import type {
@@ -159,6 +162,7 @@ interface GlobalPrefs {
   searchProvider: SearchProviderChoice;
   displayName: string;
   responseStyle: "concise" | "balanced" | "deep";
+  replyMode: "synced" | "live";
   markerSfxEnabled: boolean;
   workspaceLens: WorkspaceLens["id"];
   devMode: boolean;
@@ -288,6 +292,7 @@ export function App() {
   const [collabConnected, setCollabConnected] = useState(false);
   const [workspaceLens, setWorkspaceLens] = useState<WorkspaceLens["id"]>(initialPrefs.workspaceLens ?? "all");
   const [devMode, setDevMode] = useState<boolean>(initialPrefs.devMode ?? false);
+  const [replyMode, setReplyMode] = useState<"synced" | "live">(initialPrefs.replyMode ?? "synced");
   const [isForkMode, setIsForkMode] = useState<boolean>(() => hasForkParam());
   const [demoRunning, setDemoRunning] = useState(false);
   const [demoMuted, setDemoMuted] = useState(false);
@@ -301,6 +306,21 @@ export function App() {
   const demoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const demoBoardIdRef = useRef<string | null>(null);
   const stopDemoPlaybackRef = useRef<(() => void) | null>(null);
+  const [hybridRunning, setHybridRunning] = useState(false);
+  const [hybridPhase, setHybridPhase] = useState<"idle" | "planning" | "synthesizing" | "playing">("idle");
+  const [hybridBeatInfo, setHybridBeatInfo] = useState<{ index: number; total: number } | null>(null);
+  const [hybridVoiceLabel, setHybridVoiceLabel] = useState<"neural" | "browser" | "silent" | null>(null);
+  const [hybridMuted, setHybridMuted] = useState(false);
+  const [hybridAudioBlocked, setHybridAudioBlocked] = useState(false);
+  const hybridCancelRef = useRef(false);
+  const hybridRunningRef = useRef(false);
+  const hybridMutedRef = useRef(false);
+  const hybridSpeakingRef = useRef(false);
+  const hybridAudioRef = useRef<HTMLAudioElement | null>(null);
+  const hybridStopFnRef = useRef<(() => void) | null>(null);
+  const hybridAbortCtrlRef = useRef<AbortController | null>(null);
+  const hybridBoardIdRef = useRef<string | null>(null);
+  const stopHybridPlaybackRef = useRef<(() => void) | null>(null);
   const [fileDragging, setFileDragging] = useState(false);
   const [droppedBanner, setDroppedBanner] = useState<{ names: string[]; count: number } | null>(null);
   const [ctxMenu, setCtxMenu] = useState<{ hitId: string | null; screenX: number; screenY: number } | null>(null);
@@ -314,8 +334,8 @@ export function App() {
   } | null>(null);
 
   useEffect(() => {
-    savePrefs({ workspaceLens, devMode });
-  }, [workspaceLens, devMode]);
+    savePrefs({ workspaceLens, devMode, replyMode });
+  }, [workspaceLens, devMode, replyMode]);
 
   const pushCaption = useCallback(
     (transcriptId: string, source: "user" | "model" | "external_agent", text: string, isFinal: boolean) => {
@@ -378,6 +398,7 @@ export function App() {
     setLastAiError(null);
     setAiStateLabel("");
     handledCallIdsRef.current.clear();
+    stopHybridPlaybackRef.current?.();
     void liveSessionRef.current?.disconnect("complete");
     liveSessionRef.current = null;
     liveModalityRef.current = null;
@@ -485,10 +506,12 @@ export function App() {
       onOverlayTick: () => {
         let cur = engine.animator.cursors.get(INKPAIR_AI_PEER_ID);
         const demoSpeaking = demoSpeakingRef.current && !demoMutedRef.current;
-        if (!cur && (aiBusyRef.current || demoSpeaking)) {
+        const hybridSpeaking = hybridSpeakingRef.current && !hybridMutedRef.current;
+        const storySpeaking = demoSpeaking || hybridSpeaking;
+        if (!cur && (aiBusyRef.current || storySpeaking)) {
           const vb = engine.getViewportWorldRect();
-          engine.animator.moveCursor(INKPAIR_AI_PEER_ID, "Inkpair AI", "ai", "#00696D", vb.x + vb.w * 0.62, vb.y + vb.h * 0.44, demoSpeaking ? "Speaking" : "Thinking…");
-          engine.animator.setCursorActivity(INKPAIR_AI_PEER_ID, demoSpeaking ? "speaking" : "thinking", demoSpeaking ? "Speaking" : "Thinking…", demoSpeaking ? 0.45 : 0);
+          engine.animator.moveCursor(INKPAIR_AI_PEER_ID, "Inkpair AI", "ai", "#00696D", vb.x + vb.w * 0.62, vb.y + vb.h * 0.44, storySpeaking ? "Speaking" : "Thinking…");
+          engine.animator.setCursorActivity(INKPAIR_AI_PEER_ID, storySpeaking ? "speaking" : "thinking", storySpeaking ? "Speaking" : "Thinking…", storySpeaking ? 0.45 : 0);
           cur = engine.animator.cursors.get(INKPAIR_AI_PEER_ID);
         }
         if (!cur) return;
@@ -497,8 +520,8 @@ export function App() {
         const nativePlaying = Boolean(playbackRef.current?.isPlaying());
         if (cur.penDown || engine.animator.strokes.length > 0) {
           engine.animator.setCursorActivity(INKPAIR_AI_PEER_ID, "drawing", undefined, 0);
-        } else if (nativePlaying || modularSpeaking || demoSpeaking) {
-          const level = nativePlaying ? playbackRef.current!.getOutputLevel() : demoSpeaking ? 0.45 : 0.42;
+        } else if (nativePlaying || modularSpeaking || storySpeaking) {
+          const level = nativePlaying ? playbackRef.current!.getOutputLevel() : storySpeaking ? 0.45 : 0.42;
           engine.animator.setCursorActivity(INKPAIR_AI_PEER_ID, "speaking", "Speaking", level);
         } else if (aiBusyRef.current) {
           engine.animator.setCursorActivity(INKPAIR_AI_PEER_ID, "thinking", "Thinking…", 0);
@@ -512,6 +535,11 @@ export function App() {
         if (demoRunningRef.current) {
           stopDemoPlaybackRef.current?.();
           setStatusMsg("Stopped demo so you can sketch");
+          return;
+        }
+        if (hybridRunningRef.current) {
+          stopHybridPlaybackRef.current?.();
+          setStatusMsg("Stopped synced walkthrough so you can sketch");
           return;
         }
         if (queueRef.current && queueRef.current.getPendingCount() > 0) {
@@ -677,6 +705,9 @@ export function App() {
       collabProviderRef.current = null;
       if (demoBoardIdRef.current === activeBoardId) {
         stopDemoPlaybackRef.current?.();
+      }
+      if (hybridBoardIdRef.current === activeBoardId) {
+        stopHybridPlaybackRef.current?.();
       }
       if (sceneDiffTimerRef.current) clearTimeout(sceneDiffTimerRef.current);
       if (humanVisionTimerRef.current) clearTimeout(humanVisionTimerRef.current);
@@ -1042,50 +1073,60 @@ export function App() {
     }
   }, []);
 
+  const buildBoardContextParts = useCallback(() => {
+    const store = storeRef.current;
+    const engine = engineRef.current;
+    const sg = store?.toSceneGraph();
+    const allEls = store?.getElements() ?? [];
+    const elById = new Map(allEls.map((e) => [e.id, e]));
+    const freehand = allEls.filter((e) => e.type === "freehand");
+    const mem = store?.getMemory() ?? [];
+    const deictic = engine?.getDeicticContext();
+    const sceneSummary = sg
+      ? allEls.length === 0
+        ? "Canvas is currently empty (blank board)."
+        : [
+            `Structured Nodes (${sg.nodes.filter((n) => n.type !== "freehand").length}):`,
+            ...sg.nodes
+              .filter((n) => n.type !== "freehand")
+              .slice(0, 60)
+              .map((n) => {
+                const full = elById.get(n.id);
+                const colorNote = full?.strokeColor ? ` color=${full.strokeColor}` : "";
+                const frameNote = n.parentFrameId ? ` frame=${n.parentFrameId}` : "";
+                const propNote = n.proposalGroupId ? ` proposal=${n.proposalGroupId}` : "";
+                return `  - id="${n.id}" type=${n.type} author=${n.author} layer=${n.layer} locked=${n.locked} bbox=[${n.bbox.join(",")}]${colorNote}${frameNote}${propNote} text="${(n.text ?? "").replace(/\n/g, " / ")}"`;
+              }),
+            freehand.length > 0
+              ? `Freehand Sketches: ${freehand.length} hand-drawn stroke(s) spanning [${Math.round(Math.min(...freehand.map((f) => f.x)))},${Math.round(Math.min(...freehand.map((f) => f.y)))},${Math.round(Math.max(...freehand.map((f) => f.x + f.w)))},${Math.round(Math.max(...freehand.map((f) => f.y + f.h)))}]`
+              : "",
+            sg.edges.length > 0
+              ? `Edges (${sg.edges.length}): ` +
+                sg.edges
+                  .slice(0, 40)
+                  .map((e) => `${e.id}:${e.fromId}->${e.toId}${e.label ? `(${e.label})` : ""}`)
+                  .join(", ")
+              : ""
+          ]
+            .filter(Boolean)
+            .join("\n")
+      : undefined;
+    const memorySummary =
+      mem.length > 0 ? mem.map((m) => `- [${m.kind}] ${m.text}`).join("\n") : undefined;
+    const deicticSummary = deictic
+      ? `selected=${JSON.stringify(deictic.selectedIds)} hover=${deictic.pointerHoverId ?? "none"} circled=${JSON.stringify(deictic.laserCircledIds)} recentHumanStroke=${JSON.stringify(deictic.recentHumanStrokeBBox ?? null)}`
+      : undefined;
+    return {
+      sceneSummary,
+      memorySummary,
+      deicticSummary,
+      sourcesSummary: buildSourcesSummary(sourcesRef.current)
+    };
+  }, []);
+
   const buildSelfAwarePrompt = useCallback(
     (voiceActive: boolean) => {
-      const store = storeRef.current;
-      const engine = engineRef.current;
-      const sg = store?.toSceneGraph();
-      const allEls = store?.getElements() ?? [];
-      const elById = new Map(allEls.map((e) => [e.id, e]));
-      const freehand = allEls.filter((e) => e.type === "freehand");
-      const mem = store?.getMemory() ?? [];
-      const deictic = engine?.getDeicticContext();
-      const sceneSummary = sg
-        ? allEls.length === 0
-          ? "Canvas is currently empty (blank board)."
-          : [
-              `Structured Nodes (${sg.nodes.filter((n) => n.type !== "freehand").length}):`,
-              ...sg.nodes
-                .filter((n) => n.type !== "freehand")
-                .slice(0, 60)
-                .map((n) => {
-                  const full = elById.get(n.id);
-                  const colorNote = full?.strokeColor ? ` color=${full.strokeColor}` : "";
-                  const frameNote = n.parentFrameId ? ` frame=${n.parentFrameId}` : "";
-                  const propNote = n.proposalGroupId ? ` proposal=${n.proposalGroupId}` : "";
-                  return `  - id="${n.id}" type=${n.type} author=${n.author} layer=${n.layer} locked=${n.locked} bbox=[${n.bbox.join(",")}]${colorNote}${frameNote}${propNote} text="${(n.text ?? "").replace(/\n/g, " / ")}"`;
-                }),
-              freehand.length > 0
-                ? `Freehand Sketches: ${freehand.length} hand-drawn stroke(s) spanning [${Math.round(Math.min(...freehand.map((f) => f.x)))},${Math.round(Math.min(...freehand.map((f) => f.y)))},${Math.round(Math.max(...freehand.map((f) => f.x + f.w)))},${Math.round(Math.max(...freehand.map((f) => f.y + f.h)))}]`
-                : "",
-              sg.edges.length > 0
-                ? `Edges (${sg.edges.length}): ` +
-                  sg.edges
-                    .slice(0, 40)
-                    .map((e) => `${e.id}:${e.fromId}->${e.toId}${e.label ? `(${e.label})` : ""}`)
-                    .join(", ")
-                : ""
-            ]
-              .filter(Boolean)
-              .join("\n")
-        : undefined;
-      const memorySummary =
-        mem.length > 0 ? mem.map((m) => `- [${m.kind}] ${m.text}`).join("\n") : undefined;
-      const deicticSummary = deictic
-        ? `selected=${JSON.stringify(deictic.selectedIds)} hover=${deictic.pointerHoverId ?? "none"} circled=${JSON.stringify(deictic.laserCircledIds)} recentHumanStroke=${JSON.stringify(deictic.recentHumanStrokeBBox ?? null)}`
-        : undefined;
+      const { sceneSummary, memorySummary, deicticSummary, sourcesSummary } = buildBoardContextParts();
 
       return buildInkpairSystemContext(BUILTIN_MODE_PACKS[modeId].systemPrompt, {
         platform: platform.kind,
@@ -1098,13 +1139,13 @@ export function App() {
         fullDuplex: providerId === "gemini-live-duplex-1",
         responseStyle,
         webSearchMode: voicePrefs.searchProvider === "free" ? "free built-in DuckDuckGo" : `${voicePrefs.searchProvider} API`,
-        sourcesSummary: buildSourcesSummary(sourcesRef.current),
+        sourcesSummary,
         sceneSummary,
         memorySummary,
         deicticSummary
       });
     },
-    [activeBoardId, modeId, platform.kind, providerId, responseStyle, title, visionEnabled, voicePrefs.searchProvider]
+    [activeBoardId, buildBoardContextParts, modeId, platform.kind, providerId, responseStyle, title, visionEnabled, voicePrefs.searchProvider]
   );
 
   // Keep live session instructions fresh whenever mode, pace, vision, or attached sources change mid-call
@@ -1521,7 +1562,71 @@ export function App() {
     [attachSessionListeners, buildSelfAwarePrompt, modeId, modularCfg, platform, providerId, startMicPcmStreaming, stopMicStreaming, visionEnabled, voicePrefs]
   );
 
+  const stopHybridPlayback = useCallback(() => {
+    hybridCancelRef.current = true;
+    hybridRunningRef.current = false;
+    hybridSpeakingRef.current = false;
+    hybridBoardIdRef.current = null;
+    hybridAbortCtrlRef.current?.abort();
+    hybridAbortCtrlRef.current = null;
+    hybridStopFnRef.current?.();
+    hybridStopFnRef.current = null;
+    const audio = hybridAudioRef.current;
+    if (audio) {
+      try {
+        audio.pause();
+        audio.removeAttribute("src");
+        audio.load();
+      } catch {
+        // ignore audio teardown errors
+      }
+    }
+    if (engineRef.current) {
+      engineRef.current.suppressAutoFrame = false;
+    }
+    queueRef.current?.interrupt();
+    setHybridAudioBlocked(false);
+    setHybridRunning(false);
+    setHybridPhase("idle");
+    setHybridBeatInfo(null);
+    setHybridVoiceLabel(null);
+    setAiBusy(false);
+    setAiStateLabel((prev) => (prev.startsWith("Planning") || prev.startsWith("Synced") ? "" : prev));
+  }, []);
+
+  useEffect(() => {
+    stopHybridPlaybackRef.current = stopHybridPlayback;
+  }, [stopHybridPlayback]);
+
+  useEffect(() => {
+    if (view !== "board" && hybridRunningRef.current) {
+      stopHybridPlayback();
+    }
+  }, [view, stopHybridPlayback]);
+
+  const handleToggleHybridMute = useCallback(() => {
+    setHybridMuted((prev) => {
+      const next = !prev;
+      hybridMutedRef.current = next;
+      if (hybridAudioRef.current) {
+        hybridAudioRef.current.muted = next;
+        if (!next && hybridAudioBlocked) {
+          void hybridAudioRef.current.play().then(() => setHybridAudioBlocked(false)).catch(() => {});
+        }
+      }
+      if (next && typeof window !== "undefined" && "speechSynthesis" in window) {
+        try {
+          window.speechSynthesis.cancel();
+        } catch {
+          // ignore
+        }
+      }
+      return next;
+    });
+  }, [hybridAudioBlocked]);
+
   const toggleLiveVoice = useCallback(async () => {
+    stopHybridPlaybackRef.current?.();
     ensurePlaybackQueue().unlock();
     if (liveActive) {
       if (engineRef.current) {
@@ -1566,13 +1671,262 @@ export function App() {
     }
   }, [ensureLiveSession, ensurePlaybackQueue, liveActive, providerId, stopMicStreaming]);
 
-  const sendAiMessage = useCallback(
+  const runHybridPrompt = useCallback(
     async (text: string) => {
+      const queue = queueRef.current;
+      if (!queue) return;
+
+      if (demoRunningRef.current) {
+        stopDemoPlaybackRef.current?.();
+      }
+      if (hybridRunningRef.current) {
+        stopHybridPlayback();
+      }
+      // Pause any overlapping live playback so two voices never collide
+      playbackRef.current?.flush();
+      queue.interrupt();
+
+      // Unlock a reusable HTMLAudioElement synchronously inside the click/Enter gesture
+      if (typeof Audio !== "undefined") {
+        const audio = hybridAudioRef.current ?? new Audio();
+        audio.preload = "auto";
+        hybridAudioRef.current = audio;
+        try {
+          audio.muted = true;
+          audio.src = SILENT_UNLOCK_WAV;
+          const p = audio.play();
+          if (p) {
+            p.then(() => {
+              if (audio.src === SILENT_UNLOCK_WAV) audio.pause();
+              audio.muted = hybridMutedRef.current;
+            }).catch(() => {
+              audio.muted = hybridMutedRef.current;
+            });
+          }
+        } catch {
+          audio.muted = hybridMutedRef.current;
+        }
+      }
+
+      const kind: HybridProviderKind =
+        providerId === "modular-pipeline"
+          ? "modular"
+          : providerId === "openai-realtime-2.1" || providerId === "openai-realtime-2.1-mini"
+            ? "openai"
+            : "gemini";
+
+      const apiKey =
+        kind === "gemini"
+          ? (await platform.secrets.get("gemini_api_key")) ?? undefined
+          : kind === "openai"
+            ? (await platform.secrets.get("openai_api_key")) ?? undefined
+            : undefined;
+      const voice =
+        kind === "gemini"
+          ? voicePrefs.geminiVoice
+          : kind === "openai"
+            ? voicePrefs.openaiVoice
+            : modularCfg.ttsVoice;
+
+      if (kind !== "modular" && !apiKey) {
+        const name = kind === "gemini" ? "Gemini" : "OpenAI";
+        const msg = `Add your ${name} API key in Settings to run Synced Story mode (or click Watch Live Demo for zero-key preview).`;
+        setLastAiError(msg);
+        setStatusMsg(msg);
+        setSettingsOpen(true);
+        return;
+      }
+
+      const ac = new AbortController();
+      hybridAbortCtrlRef.current = ac;
+      hybridCancelRef.current = false;
+      hybridRunningRef.current = true;
+      hybridSpeakingRef.current = false;
+      hybridBoardIdRef.current = activeBoardId;
+      setHybridAudioBlocked(false);
+      setHybridRunning(true);
+      setHybridPhase("planning");
+      setHybridBeatInfo(null);
+      setHybridVoiceLabel(voiceReplyEnabledRef.current ? (kind === "modular" && modularCfg.ttsProvider === "browser" ? "browser" : "neural") : "silent");
+      setAiBusy(true);
+      setAiStateLabel("Planning storyboard…");
+      setStatusMsg("Planning choreographed storyboard…");
+
+      const eng = engineRef.current;
+      let runBounds: { minX: number; minY: number; maxX: number; maxY: number } | null = null;
+      const includeRect = (r: { x: number; y: number; w: number; h: number }) => {
+        runBounds = runBounds
+          ? {
+              minX: Math.min(runBounds.minX, r.x),
+              minY: Math.min(runBounds.minY, r.y),
+              maxX: Math.max(runBounds.maxX, r.x + r.w),
+              maxY: Math.max(runBounds.maxY, r.y + r.h)
+            }
+          : { minX: r.x, minY: r.y, maxX: r.x + r.w, maxY: r.y + r.h };
+      };
+
+      try {
+        const { sceneSummary, memorySummary, deicticSummary, sourcesSummary } = buildBoardContextParts();
+        const storyboard = await planHybridStoryboard({
+          provider: kind,
+          prompt: text,
+          modeId,
+          responseStyle,
+          boardTitle: title,
+          sceneSummary,
+          memorySummary,
+          sourcesSummary,
+          deicticSummary,
+          apiKey,
+          modularConfig: kind === "modular" ? modularCfg : undefined,
+          signal: ac.signal
+        });
+
+        if (hybridCancelRef.current || ac.signal.aborted) return;
+
+        // Match the clean full-screen Live Demo stage: close drawer so full canvas + Live Captions shine!
+        setDrawerOpen(false);
+        setHybridPhase("playing");
+        setCaptionsExpanded(true);
+        setAiStateLabel(`Synced Story · 1/${storyboard.beats.length}`);
+        if (eng) {
+          eng.suppressAutoFrame = true;
+        }
+
+        let stepIdx = 0;
+        const result = await runHybridStoryboard({
+          storyboard,
+          provider: kind,
+          apiKey,
+          voice,
+          modularConfig: kind === "modular" ? modularCfg : undefined,
+          audioElement: hybridAudioRef.current,
+          voiceEnabled: voiceReplyEnabledRef.current,
+          isMuted: () => hybridMutedRef.current,
+          isCancelled: () => hybridCancelRef.current || ac.signal.aborted,
+          executeAction: async (action) => queue.enqueueAndAwait(action),
+          onBeatStart: ({ index, total, caption }) => {
+            stepIdx += 1;
+            setHybridBeatInfo({ index, total });
+            setAiStateLabel(`Synced Story · ${index + 1}/${total}`);
+            pushCaption(`hybrid_${Date.now()}_${stepIdx}`, "model", caption, true);
+          },
+          onStepElements: (ids, _beatIndex, bounds) => {
+            if (!eng) return;
+            const store = storeRef.current;
+            const rects: Array<{ x: number; y: number; w: number; h: number }> = [];
+            if (bounds) {
+              rects.push(bounds);
+              includeRect(bounds);
+            } else {
+              for (const id of ids) {
+                const el = store?.getElement(id);
+                if (el) {
+                  rects.push(el);
+                  includeRect(el);
+                }
+              }
+            }
+            const vb = eng.getViewportWorldRect();
+            const pad = 48;
+            const escaped = rects.some(
+              (r) =>
+                r.x < vb.x + pad ||
+                r.y < vb.y + pad ||
+                r.x + r.w > vb.x + vb.w - pad ||
+                r.y + r.h > vb.y + vb.h - pad
+            );
+            if (escaped && runBounds) {
+              const css = eng.getViewportCss();
+              const bw = Math.max(120, runBounds.maxX - runBounds.minX);
+              const bh = Math.max(120, runBounds.maxY - runBounds.minY);
+              const zoom = Math.max(
+                0.35,
+                Math.min(1.05, Math.min((css.w - 180) / bw, (css.h - 180) / bh))
+              );
+              eng.panToWorldCenter(
+                (runBounds.minX + runBounds.maxX) / 2,
+                (runBounds.minY + runBounds.maxY) / 2,
+                zoom,
+                true
+              );
+            }
+          },
+          onSpeakingChange: (speaking) => {
+            hybridSpeakingRef.current = speaking;
+          },
+          onAudioBlocked: () => setHybridAudioBlocked(true),
+          onVoiceFallback: (mode, reason) => {
+            setHybridVoiceLabel(mode);
+            setStatusMsg(reason);
+          },
+          onSynthesizingChange: (synthesizing, beatIndex) => {
+            if (beatIndex === 0) {
+              setHybridPhase(synthesizing ? "synthesizing" : "playing");
+              setAiStateLabel(synthesizing ? "Preparing voice…" : `Synced Story · 1/${storyboard.beats.length}`);
+            }
+          },
+          registerStop: (stop) => {
+            hybridStopFnRef.current = stop;
+          }
+        });
+
+        if (result.completed) {
+          setHybridVoiceLabel(result.usedVoice);
+          setStatusMsg("Synced walkthrough complete");
+        }
+      } catch (err) {
+        if ((err as { name?: string }).name === "AbortError" || hybridCancelRef.current) return;
+        const msg = err instanceof Error ? err.message : "Synced walkthrough failed";
+        setLastAiError(msg);
+        setAiStateLabel("Error");
+        setStatusMsg(msg);
+        setDrawerOpen(true);
+      } finally {
+        if (eng) eng.suppressAutoFrame = false;
+        hybridRunningRef.current = false;
+        hybridSpeakingRef.current = false;
+        hybridBoardIdRef.current = null;
+        hybridStopFnRef.current = null;
+        hybridAbortCtrlRef.current = null;
+        setHybridRunning(false);
+        setHybridPhase("idle");
+        setHybridBeatInfo(null);
+        setAiBusy(false);
+        setAiStateLabel((prev) => (prev === "Error" ? prev : "Ready"));
+      }
+    },
+    [
+      activeBoardId,
+      buildBoardContextParts,
+      modeId,
+      modularCfg,
+      platform,
+      providerId,
+      pushCaption,
+      responseStyle,
+      stopHybridPlayback,
+      title,
+      voicePrefs.geminiVoice,
+      voicePrefs.openaiVoice
+    ]
+  );
+
+  const sendAiMessage = useCallback(
+    async (text: string, opts?: { forceSynced?: boolean }) => {
       // Unlock WebAudio synchronously inside the user's Enter/Send gesture so AI voice plays reliably!
       ensurePlaybackQueue().unlock();
       setLastAiError(null);
       setDrawerOpen(true);
       pushCaption(`u_${Date.now()}`, "user", text, true);
+
+      if (opts?.forceSynced || replyMode === "synced") {
+        // Keep drawer open only if there is an error — cinema canvas opens automatically on playback!
+        await runHybridPrompt(text);
+        return;
+      }
+
+      stopHybridPlaybackRef.current?.();
 
       try {
         setAiBusy(true);
@@ -1600,7 +1954,7 @@ export function App() {
         setAiStateLabel("Error");
       }
     },
-    [ensureLiveSession, ensurePlaybackQueue, providerId, pushCaption]
+    [ensureLiveSession, ensurePlaybackQueue, pushCaption, replyMode, runHybridPrompt]
   );
 
   const toggleVision = useCallback(() => {
@@ -1743,6 +2097,9 @@ export function App() {
 
   const handleStartDemo = () => {
     if (demoRunningRef.current) return;
+    if (hybridRunningRef.current) {
+      stopHybridPlaybackRef.current?.();
+    }
     demoCancelRef.current = false;
     demoRunningRef.current = true;
     demoSpeakingRef.current = false;
@@ -2207,8 +2564,70 @@ export function App() {
         </div>
       )}
 
+      {/* Synced Story Running Banner (Hybrid Plan-then-Speak) */}
+      {hybridRunning && !demoRunning && (
+        <div
+          className="floating-surface"
+          style={{
+            position: "fixed",
+            top: 66,
+            left: "50%",
+            transform: "translateX(-50%)",
+            zIndex: 46,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            flexWrap: "wrap",
+            gap: 8,
+            maxWidth: "calc(100vw - 24px)",
+            padding: "7px 14px",
+            borderRadius: 999,
+            borderColor: "var(--secondary)"
+          }}
+        >
+          <Sparkles size={14} color="var(--secondary)" aria-hidden="true" />
+          <span style={{ fontSize: 12.5, fontWeight: 600 }}>Synced Story</span>
+          <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+            {hybridPhase === "planning"
+              ? "Planning storyboard…"
+              : hybridPhase === "synthesizing"
+                ? "Preparing voice…"
+                : hybridBeatInfo
+                  ? `Beat ${hybridBeatInfo.index + 1}/${hybridBeatInfo.total}`
+                  : "Playing…"}
+            {hybridVoiceLabel === "browser"
+              ? " · Browser voice"
+              : hybridVoiceLabel === "silent"
+                ? " · Captions only"
+                : hybridVoiceLabel === "neural" && hybridPhase === "playing"
+                  ? " · Neural voice"
+                  : ""}
+          </span>
+          <button
+            type="button"
+            className="pill-btn"
+            aria-label={hybridMuted || hybridAudioBlocked ? "Unmute synced walkthrough" : "Mute synced walkthrough"}
+            onClick={handleToggleHybridMute}
+            style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+          >
+            {hybridMuted || hybridAudioBlocked ? <VolumeX size={13} aria-hidden="true" /> : <Volume2 size={13} aria-hidden="true" />}
+            {hybridAudioBlocked ? "Enable Audio" : hybridMuted ? "Unmute" : "Mute"}
+          </button>
+          <button
+            type="button"
+            className="pill-btn"
+            onClick={() => {
+              stopHybridPlayback();
+              setStatusMsg("Stopped synced walkthrough");
+            }}
+          >
+            Stop
+          </button>
+        </div>
+      )}
+
       {/* Drop-Anything 1-Click Action Banner */}
-      {droppedBanner && !demoRunning && (
+      {droppedBanner && !demoRunning && !hybridRunning && (
         <div
           className="floating-surface"
           style={{
@@ -2583,7 +3002,19 @@ export function App() {
         {!drawerOpen && captionsExpanded && captions.length > 0 && (
           <section className="captions-card floating-surface" aria-label="Scrollable live captions">
             <div className="captions-head">
-              <span>Live Captions · {liveActive ? "Voice Live" : voiceReplyEnabled ? "Text + Voice" : "Text Only"} ({captions.length})</span>
+              <span>
+                Live Captions ·{" "}
+                {demoRunning
+                  ? "Demo Voice"
+                  : hybridRunning
+                    ? "Synced Story"
+                    : liveActive
+                      ? "Voice Live"
+                      : voiceReplyEnabled
+                        ? "Text + Voice"
+                        : "Text Only"}{" "}
+                ({captions.length})
+              </span>
               <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                 {audioBlocked && voiceReplyEnabled && (
                   <button
@@ -2802,6 +3233,7 @@ export function App() {
         visionEnabled={visionEnabled}
         modeId={modeId}
         responseStyle={responseStyle}
+        replyMode={replyMode}
         providerId={providerId}
         hasBoardElements={(storeRef.current?.getElements().length ?? 0) > 0}
         captions={captions}
@@ -2816,11 +3248,12 @@ export function App() {
         }}
         onToggleVision={toggleVision}
         onInterrupt={() => {
+          stopHybridPlayback();
           playbackRef.current?.flush();
           if (engineRef.current) {
-      engineRef.current.suppressAutoFrame = false;
-    }
-    queueRef.current?.interrupt();
+            engineRef.current.suppressAutoFrame = false;
+          }
+          queueRef.current?.interrupt();
           setAiBusy(false);
           setAiStateLabel("Interrupted");
         }}
@@ -2843,9 +3276,11 @@ export function App() {
           registry.update(activeBoardId, { modeId: m });
         }}
         onResponseStyleChange={setResponseStyle}
+        onReplyModeChange={setReplyMode}
         onWalkThroughBoard={() => {
           void sendAiMessage(
-            "Walk me through what's on this board step by step like a human teammate. Use attention_spotlight to dim distractions, attention_walk_edge to trace the arrows as you talk, and camera_pan_to if anything is off screen."
+            "Walk me through what's on this board step by step like a human teammate. Spotlight key ideas, trace arrows, circle any bottlenecks in red, and add a crisp takeaway decision at the end.",
+            { forceSynced: true }
           );
         }}
         onSendMessage={(txt) => void sendAiMessage(txt)}
