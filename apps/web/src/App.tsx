@@ -110,7 +110,7 @@ import { SettingsModal, type AiEtiquette } from "./components/SettingsModal";
 import { ShareModal, type PeerPresenceInfo } from "./components/ShareModal";
 import { ShortcutsModal } from "./components/ShortcutsModal";
 import { TeammateDrawer, type AiTraceItem } from "./components/TeammateDrawer";
-import { runZeroKeyInteractiveDemo } from "./demo-script";
+import { SILENT_UNLOCK_WAV, runZeroKeyInteractiveDemo } from "./demo-script";
 import { droppedMermaidActions } from "./lib/mermaid-drop";
 import { downloadTextFile } from "./lib/download";
 import { WORKSPACE_LENSES, nextWorkspaceLens, type WorkspaceLens } from "./lib/workspace-lens";
@@ -290,7 +290,17 @@ export function App() {
   const [devMode, setDevMode] = useState<boolean>(initialPrefs.devMode ?? false);
   const [isForkMode, setIsForkMode] = useState<boolean>(() => hasForkParam());
   const [demoRunning, setDemoRunning] = useState(false);
+  const [demoMuted, setDemoMuted] = useState(false);
+  const [demoAudioBlocked, setDemoAudioBlocked] = useState(false);
   const demoCancelRef = useRef(false);
+  const demoRunningRef = useRef(false);
+  const demoMutedRef = useRef(false);
+  const demoSpeakingRef = useRef(false);
+  const demoAudioRef = useRef<HTMLAudioElement | null>(null);
+  const demoStopFnRef = useRef<(() => void) | null>(null);
+  const demoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const demoBoardIdRef = useRef<string | null>(null);
+  const stopDemoPlaybackRef = useRef<(() => void) | null>(null);
   const [fileDragging, setFileDragging] = useState(false);
   const [droppedBanner, setDroppedBanner] = useState<{ names: string[]; count: number } | null>(null);
   const [ctxMenu, setCtxMenu] = useState<{ hitId: string | null; screenX: number; screenY: number } | null>(null);
@@ -474,10 +484,11 @@ export function App() {
       },
       onOverlayTick: () => {
         let cur = engine.animator.cursors.get(INKPAIR_AI_PEER_ID);
-        if (!cur && aiBusyRef.current) {
+        const demoSpeaking = demoSpeakingRef.current && !demoMutedRef.current;
+        if (!cur && (aiBusyRef.current || demoSpeaking)) {
           const vb = engine.getViewportWorldRect();
-          engine.animator.moveCursor(INKPAIR_AI_PEER_ID, "Inkpair AI", "ai", "#00696D", vb.x + vb.w * 0.62, vb.y + vb.h * 0.44, "Thinking…");
-          engine.animator.setCursorActivity(INKPAIR_AI_PEER_ID, "thinking", "Thinking…", 0);
+          engine.animator.moveCursor(INKPAIR_AI_PEER_ID, "Inkpair AI", "ai", "#00696D", vb.x + vb.w * 0.62, vb.y + vb.h * 0.44, demoSpeaking ? "Speaking" : "Thinking…");
+          engine.animator.setCursorActivity(INKPAIR_AI_PEER_ID, demoSpeaking ? "speaking" : "thinking", demoSpeaking ? "Speaking" : "Thinking…", demoSpeaking ? 0.45 : 0);
           cur = engine.animator.cursors.get(INKPAIR_AI_PEER_ID);
         }
         if (!cur) return;
@@ -486,8 +497,8 @@ export function App() {
         const nativePlaying = Boolean(playbackRef.current?.isPlaying());
         if (cur.penDown || engine.animator.strokes.length > 0) {
           engine.animator.setCursorActivity(INKPAIR_AI_PEER_ID, "drawing", undefined, 0);
-        } else if (nativePlaying || modularSpeaking) {
-          const level = nativePlaying ? playbackRef.current!.getOutputLevel() : 0.42;
+        } else if (nativePlaying || modularSpeaking || demoSpeaking) {
+          const level = nativePlaying ? playbackRef.current!.getOutputLevel() : demoSpeaking ? 0.45 : 0.42;
           engine.animator.setCursorActivity(INKPAIR_AI_PEER_ID, "speaking", "Speaking", level);
         } else if (aiBusyRef.current) {
           engine.animator.setCursorActivity(INKPAIR_AI_PEER_ID, "thinking", "Thinking…", 0);
@@ -498,6 +509,11 @@ export function App() {
         }
       },
       onPenInterrupt: () => {
+        if (demoRunningRef.current) {
+          stopDemoPlaybackRef.current?.();
+          setStatusMsg("Stopped demo so you can sketch");
+          return;
+        }
         if (queueRef.current && queueRef.current.getPendingCount() > 0) {
           queueRef.current.interrupt();
           setStatusMsg("Paused AI drawing so you can sketch");
@@ -659,6 +675,9 @@ export function App() {
       unsub();
       collabProvider?.destroy();
       collabProviderRef.current = null;
+      if (demoBoardIdRef.current === activeBoardId) {
+        stopDemoPlaybackRef.current?.();
+      }
       if (sceneDiffTimerRef.current) clearTimeout(sceneDiffTimerRef.current);
       if (humanVisionTimerRef.current) clearTimeout(humanVisionTimerRef.current);
       setCollabConnected(false);
@@ -1658,28 +1677,107 @@ export function App() {
     setStatusMsg("Exported Student Study Sheet (.md)");
   };
 
-  const handleStopDemo = () => {
+  const stopDemoPlayback = useCallback(() => {
     demoCancelRef.current = true;
+    demoRunningRef.current = false;
+    demoSpeakingRef.current = false;
+    demoBoardIdRef.current = null;
+    if (demoTimerRef.current) {
+      clearTimeout(demoTimerRef.current);
+      demoTimerRef.current = null;
+    }
+    demoStopFnRef.current?.();
+    demoStopFnRef.current = null;
+    const audio = demoAudioRef.current;
+    if (audio) {
+      try {
+        audio.pause();
+        audio.removeAttribute("src");
+        audio.load();
+      } catch {
+        // ignore audio teardown errors
+      }
+    }
     queueRef.current?.interrupt();
+    setDemoAudioBlocked(false);
     setDemoRunning(false);
+  }, []);
+
+  useEffect(() => {
+    stopDemoPlaybackRef.current = stopDemoPlayback;
+  }, [stopDemoPlayback]);
+
+  useEffect(() => {
+    if (view !== "board" && demoRunningRef.current) {
+      stopDemoPlayback();
+    }
+  }, [view, stopDemoPlayback]);
+
+  const handleToggleDemoMute = useCallback(() => {
+    setDemoMuted((prev) => {
+      const next = !prev;
+      demoMutedRef.current = next;
+      if (demoAudioRef.current) {
+        demoAudioRef.current.muted = next;
+        if (!next && demoAudioBlocked) {
+          void demoAudioRef.current.play().then(() => setDemoAudioBlocked(false)).catch(() => {});
+        }
+      }
+      return next;
+    });
+  }, [demoAudioBlocked]);
+
+  const handleStopDemo = () => {
+    stopDemoPlayback();
     setStatusMsg("Stopped live demo");
   };
 
   const handleStartDemo = () => {
-    if (demoRunning) return;
+    if (demoRunningRef.current) return;
     demoCancelRef.current = false;
+    demoRunningRef.current = true;
+    demoSpeakingRef.current = false;
+    setDemoAudioBlocked(false);
+
+    // Unlock a reusable HTMLAudioElement synchronously inside the click gesture for browser autoplay policies.
+    if (typeof Audio !== "undefined") {
+      const audio = demoAudioRef.current ?? new Audio();
+      audio.preload = "auto";
+      demoAudioRef.current = audio;
+      try {
+        audio.muted = true;
+        audio.src = SILENT_UNLOCK_WAV;
+        const p = audio.play();
+        if (p) {
+          p.then(() => {
+            if (audio.src === SILENT_UNLOCK_WAV) audio.pause();
+            audio.muted = demoMutedRef.current;
+          }).catch(() => {
+            audio.muted = demoMutedRef.current;
+          });
+        }
+      } catch {
+        audio.muted = demoMutedRef.current;
+      }
+    }
+
+    let targetBoardId = activeBoardId;
     if (view === "dashboard" || (storeRef.current?.getElements().length ?? 0) > 0) {
       const created = registry.create({ title: "Live AI Demo · Read Cache", modeId: "architect", template: "blank" });
+      targetBoardId = created.id;
       setBoards(registry.list());
       switchBoard(created.id);
     }
+    demoBoardIdRef.current = targetBoardId;
     setDemoRunning(true);
     setCaptionsExpanded(true);
-    setStatusMsg("Running zero-key live AI whiteboard demo…");
-    setTimeout(() => {
+    setStatusMsg("Running zero-key demo with pre-recorded voiceover…");
+
+    demoTimerRef.current = setTimeout(() => {
+      demoTimerRef.current = null;
       const q = queueRef.current;
       if (!q || demoCancelRef.current) {
-        setDemoRunning(false);
+        stopDemoPlayback();
         return;
       }
       let stepIdx = 0;
@@ -1689,11 +1787,27 @@ export function App() {
           stepIdx += 1;
           pushCaption(`demo_${Date.now()}_${stepIdx}`, "model", text, true);
         },
-        () => demoCancelRef.current
+        () => demoCancelRef.current,
+        {
+          audioElement: demoAudioRef.current,
+          isMuted: () => demoMutedRef.current,
+          onSpeakingChange: (speaking) => {
+            demoSpeakingRef.current = speaking;
+          },
+          onAudioBlocked: () => setDemoAudioBlocked(true),
+          registerStop: (stop) => {
+            demoStopFnRef.current = stop;
+          }
+        }
       ).finally(() => {
+        const wasCancelled = demoCancelRef.current;
+        demoRunningRef.current = false;
+        demoSpeakingRef.current = false;
+        demoBoardIdRef.current = null;
+        demoStopFnRef.current = null;
         setDemoRunning(false);
-        if (!demoCancelRef.current) {
-          setStatusMsg("Demo complete! Accept or Reject the draft Redis cache, or ask AI anything.");
+        if (!wasCancelled) {
+          setStatusMsg("Demo complete! Accept or Reject the draft Redis cache, or add an API key for live interactive voice.");
         }
       });
     }, 350);
@@ -2047,14 +2161,30 @@ export function App() {
             zIndex: 46,
             display: "flex",
             alignItems: "center",
-            gap: 10,
+            justifyContent: "center",
+            flexWrap: "wrap",
+            gap: 8,
+            maxWidth: "calc(100vw - 24px)",
             padding: "7px 14px",
             borderRadius: 999,
             borderColor: "var(--secondary)"
           }}
         >
           <Sparkles size={14} color="var(--secondary)" aria-hidden="true" />
-          <span style={{ fontSize: 12.5, fontWeight: 600 }}>Live AI Whiteboard Demo</span>
+          <span style={{ fontSize: 12.5, fontWeight: 600 }}>Zero-Key Demo</span>
+          <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+            Pre-recorded voice — add an API key for live interactive voice
+          </span>
+          <button
+            type="button"
+            className="pill-btn"
+            aria-label={demoMuted || demoAudioBlocked ? "Unmute demo voiceover" : "Mute demo voiceover"}
+            onClick={handleToggleDemoMute}
+            style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+          >
+            {demoMuted || demoAudioBlocked ? <VolumeX size={13} aria-hidden="true" /> : <Volume2 size={13} aria-hidden="true" />}
+            {demoAudioBlocked ? "Enable Audio" : demoMuted ? "Unmute" : "Mute"}
+          </button>
           <button type="button" className="pill-btn" onClick={handleStopDemo}>
             Stop Demo
           </button>
